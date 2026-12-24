@@ -28,6 +28,13 @@ export interface GenerateFlatASTOptions {
   parseOpts?: ParseCodeOptions;
   /** Preview compact scopes and token-free ASTs for this operation. */
   nextMajorDefaults?: boolean;
+  /**
+   * Apply eligible replacement batches by splicing regenerated statement-list
+   * entries instead of reparsing the whole program. `'verify'` rebuilds after
+   * every in-place commit, asserts equality, and restores the pre-commit tree
+   * if the comparison fails. @default false
+   */
+  inPlaceCommits?: boolean | 'verify';
 }
 
 /** Rebuild strategy used by {@link applyIteratively}. */
@@ -342,6 +349,8 @@ export class Arborist {
   logger: typeof logger;
   /** First mark-epoch conflict recorded on this session, if any. */
   markConflict: {nodeId: number; reason: string} | null;
+  /** Number of successful in-place commits on this session. */
+  inPlaceCommitCount: number;
 
   /** Construct from source or an existing flat AST. */
   constructor(scriptOrFlatAstArr: string | ASTNode[], options?: GenerateFlatASTOptions);

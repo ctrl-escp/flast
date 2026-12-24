@@ -11,6 +11,7 @@ import {
   subtreeHasEarlierMark,
   walkAstValue,
 } from './markEpochs.js';
+import {isStableRebuild, tryInPlaceCommit, verifyAgainstRebuild} from './inPlaceCommits.js';
 
 /** @import {ASTNode, GenerateFlatASTOptions} from './types.d.ts' */
 
@@ -918,6 +919,8 @@ export class Arborist {
     this.options               = options;
     this.logger = logger;
     this.markConflict = null;
+    this.inPlaceCommitCount = 0;
+    this._inPlaceStable = false;
     if (typeof scriptOrFlatAstArr === 'string') {
       this.script = scriptOrFlatAstArr;
       this._adoptAst(generateFlatAST(scriptOrFlatAstArr, options));
@@ -1406,6 +1409,7 @@ export class Arborist {
     this._adoptAst(fullAst);
     this.script = script;
     this.options = fullOptions;
+    this._inPlaceStable = isStableRebuild(this.ast[0], this.ast);
     return this;
   }
 
@@ -1433,6 +1437,44 @@ export class Arborist {
       // snapshots, and rollback closures for the common empty-queue check.
       ++this.appliedCounter;
       return 0;
+    }
+    if (this.options.inPlaceCommits) {
+      const originalScript = this.script;
+      const originalSourceType = this.ast[0]?.sourceType;
+      const queuedReplacements = this.replacements.map(([node, replacement]) => [node.nodeId, replacement]);
+      const queuedDeletions = this.markedForDeletion.slice();
+      const inPlaceCountBefore = this.inPlaceCommitCount || 0;
+      const appliedBefore = this.appliedCounter;
+      const stableBefore = this._inPlaceStable;
+      const inPlaceApplied = tryInPlaceCommit(this);
+      if (inPlaceApplied !== null) {
+        if (this.options.inPlaceCommits === 'verify') {
+          try {
+            verifyAgainstRebuild(this);
+          } catch (error) {
+            const restoredAst = rebuildFlatAst(originalScript, originalSourceType, this.options);
+            if (restoredAst.length) this._adoptAst(restoredAst);
+            this.script = originalScript;
+            this.inPlaceCommitCount = inPlaceCountBefore;
+            this.appliedCounter = appliedBefore;
+            this._inPlaceStable = stableBefore;
+            this.replacements = [];
+            this.markedForDeletion = [];
+            for (let i = 0; i < queuedReplacements.length; i++) {
+              const [nodeId, replacement] = queuedReplacements[i];
+              const node = this.ast[nodeId];
+              if (node) this.markNode(node, replacement);
+            }
+            for (let i = 0; i < queuedDeletions.length; i++) {
+              const node = this.ast[queuedDeletions[i]];
+              if (node) this.markNode(node);
+            }
+            throw error;
+          }
+        }
+        ++this.appliedCounter;
+        return inPlaceApplied;
+      }
     }
     let changesCounter = 0;
     let rootNode = this.ast[0];
@@ -1621,6 +1663,7 @@ export class Arborist {
         if (ast && ast.length) {
           this._adoptAst(ast);
           this.script = script;
+          this._inPlaceStable = isStableRebuild(this.ast[0], this.ast);
         }
         else {
           this.logger.log(`[-] Modified script is invalid. Reverting ${changesCounter} changes...`);
