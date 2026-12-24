@@ -36,14 +36,14 @@
   "homepage": "https://github.com/ctrl-escp/flast#readme",
   "dependencies": {
     "escodegen": "npm:@javascript-obfuscator/escodegen@2.4.2",
-    "eslint-scope": "^9.1.2",
+    "eslint-scope": "^9.1.3",
     "espree": "^11.2.0"
   },
   "devDependencies": {
-    "@eslint/eslintrc": "^3.3.6",
+    "@eslint/eslintrc": "^3.3.7",
     "@eslint/js": "^10.0.1",
-    "eslint": "^10.7.0",
-    "globals": "^17.7.0",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1",
     "husky": "^9.1.7"
   }
 }
