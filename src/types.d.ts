@@ -312,6 +312,8 @@ export class Arborist {
   options: GenerateFlatASTOptions;
   /** Shared logger instance. */
   logger: typeof logger;
+  /** First mark-epoch conflict recorded on this session, if any. */
+  markConflict: {nodeId: number; reason: string} | null;
 
   /** Construct from source or an existing flat AST. */
   constructor(scriptOrFlatAstArr: string | ASTNode[], options?: GenerateFlatASTOptions);
@@ -335,6 +337,25 @@ export class Arborist {
   applyChanges(): number;
   /** Replace compact scope metadata with one authoritative full-scope rebuild. */
   finalizeScopes(): this;
+  /**
+   * Return the append-only mark log for a root owned by an Arborist.
+   * Bare `generateFlatAST` trees return `undefined`. Rolled-back entries stay
+   * in the array with `isMarked === false`.
+   */
+  static getMarkLog(root: ASTNode): ASTNode[] | undefined;
+  /** Start or advance a mark epoch and return a rollback checkpoint. */
+  beginMarkEpoch(): {epoch: number; replacements: number; deletions: number};
+  /** Discard marks queued since a checkpoint. */
+  rollbackMarkEpoch(checkpoint: {epoch: number; replacements: number; deletions: number}): number;
+  /** Drop epoch tracking while leaving queued marks intact. */
+  endMarkEpochs(): void;
+}
+
+/** Thrown when a mark conflicts with an earlier mark epoch. */
+export class MarkConflictError extends Error {
+  nodeId: number;
+  reason: string;
+  constructor(nodeId: number, reason: string);
 }
 
 /**

@@ -1,6 +1,16 @@
 import {logger} from './utils/logger.js';
 import {shouldUseNextMajorDefaults} from './utils/nextMajorDefaults.js';
 import {assignNodeLineage, defineNodeAncestry, generateCode, generateFlatAST} from './flast.js';
+import {
+  adjustMarkedDescendants,
+  attachMarkLog,
+  computeBindingDelta,
+  findBindingConflict,
+  getMarkLog,
+  recordMarkedNode,
+  subtreeHasEarlierMark,
+  walkAstValue,
+} from './markEpochs.js';
 
 /** @import {ASTNode, GenerateFlatASTOptions} from './types.d.ts' */
 
@@ -868,6 +878,22 @@ export class ModifierRunLimitError extends Error {
   }
 }
 
+/**
+ * Thrown when a mark conflicts with an earlier mark epoch.
+ */
+export class MarkConflictError extends Error {
+  /**
+   * @param {number} nodeId Target node id that conflicted.
+   * @param {string} reason Conflict reason such as `marked-ancestor`.
+   */
+  constructor(nodeId, reason) {
+    super(`Mark conflict at node ${nodeId}: ${reason}`);
+    this.name = 'MarkConflictError';
+    this.nodeId = nodeId;
+    this.reason = reason;
+  }
+}
+
 export class Arborist {
   /**
    * Create a mutation queue from source or an existing flat AST.
@@ -891,12 +917,34 @@ export class Arborist {
     this.replacements          = [];
     this.options               = options;
     this.logger = logger;
+    this.markConflict = null;
     if (typeof scriptOrFlatAstArr === 'string') {
       this.script = scriptOrFlatAstArr;
-      this.ast = generateFlatAST(scriptOrFlatAstArr, options);
+      this._adoptAst(generateFlatAST(scriptOrFlatAstArr, options));
     } else if (Array.isArray(scriptOrFlatAstArr)) {
-      this.ast = scriptOrFlatAstArr;
+      this._adoptAst(scriptOrFlatAstArr);
     } else throw Error('Undetermined argument');
+  }
+
+  /**
+   * Install an AST and attach a fresh mark log to its root.
+   *
+   * @param {ASTNode[]} ast Flat AST owned by this Arborist.
+   * @return {void}
+   */
+  _adoptAst(ast) {
+    this.ast = ast;
+    if (ast?.[0]) attachMarkLog(ast[0]);
+  }
+
+  /**
+   * Return the mark log for an AST root previously owned by an Arborist.
+   *
+   * @param {ASTNode} root Program root.
+   * @return {ASTNode[]|undefined} Append-only marked nodes, or undefined.
+   */
+  static getMarkLog(root) {
+    return getMarkLog(root);
   }
 
   /**
@@ -1018,6 +1066,9 @@ export class Arborist {
 	 * @return {void}
 	 */
   markNode(targetNode, replacementNode) {
+    if (replacementNode) {
+      if (this._epochActive) this._checkMarkConflicts(targetNode, replacementNode);
+    }
     let currentNode = targetNode;
     while (currentNode) {
       if (currentNode.isMarked) return;
@@ -1030,11 +1081,12 @@ export class Arborist {
     }
     if (replacementNode) {  // Mark for replacement
       this.replacements.push([targetNode, replacementNode]);
-      targetNode.isMarked = true;
+      this._commitSuccessfulMark(targetNode, replacementNode);
       if (this._maxMarkedNodes !== undefined) this._markedNodesCount++;
       if (typeof this._onMark === 'function') this._onMark(targetNode.nodeId, replacementNode);
     } else {                // Mark for deletion
       targetNode = this._getCorrectTargetForDeletion(targetNode);
+      if (this._epochActive) this._checkMarkConflicts(targetNode);
       if (!targetNode.parentNode) return;
       if (targetNode.isEmpty) this.markNode(targetNode, {type: 'EmptyStatement'});
       else if (!targetNode.isMarked) {
@@ -1045,11 +1097,217 @@ export class Arborist {
           this._markedNodesCount++;
         }
         this.markedForDeletion.push(targetNode.nodeId);
-        targetNode.isMarked = true;
         targetNode.isMarkedForDeletion = true;
+        this._commitSuccessfulMark(targetNode);
         if (typeof this._onMark === 'function') this._onMark(targetNode.nodeId);
       }
     }
+  }
+
+  /**
+   * Record a successful mark on the node, log, and epoch bookkeeping.
+   *
+   * @param {ASTNode} targetNode Node that was marked.
+   * @param {object} [replacementNode] Replacement used for binding deltas.
+   * @return {void}
+   */
+  _commitSuccessfulMark(targetNode, replacementNode) {
+    targetNode.isMarked = true;
+    recordMarkedNode(this.ast, targetNode);
+    if (!this._epochActive) return;
+    targetNode._markEpoch = this._markEpoch;
+    adjustMarkedDescendants(targetNode, 1);
+    const delta = computeBindingDelta(targetNode, replacementNode, this.ast);
+    this._epochRemoved[this._markEpoch] ||= new Set();
+    this._epochIntroduced[this._markEpoch] ||= new Set();
+    for (const key of delta.removed) this._epochRemoved[this._markEpoch].add(key);
+    for (const key of delta.introduced) this._epochIntroduced[this._markEpoch].add(key);
+    this._epochMarkDeltas.push({
+      node: targetNode,
+      removed: delta.removed,
+      introduced: delta.introduced,
+    });
+  }
+
+  /**
+   * Raise and record the first mark-epoch conflict.
+   *
+   * @param {number} nodeId Conflicting target id.
+   * @param {string} reason Conflict reason.
+   * @return {never}
+   */
+  _raiseMarkConflict(nodeId, reason) {
+    if (!this.markConflict) this.markConflict = {nodeId, reason};
+    throw new MarkConflictError(nodeId, reason);
+  }
+
+  /**
+   * Detect conflicts against strictly earlier mark epochs.
+   *
+   * @param {ASTNode} targetNode Candidate mark target.
+   * @param {object} [replacementNode] Candidate replacement.
+   * @return {void}
+   */
+  _checkMarkConflicts(targetNode, replacementNode) {
+    const currentEpoch = this._markEpoch;
+    let current = targetNode;
+    while (current) {
+      if (current.isMarked && (current._markEpoch ?? 0) < currentEpoch) {
+        this._raiseMarkConflict(
+          targetNode.nodeId,
+          current === targetNode ? 'marked-target' : 'marked-ancestor',
+        );
+      }
+      current = current.parentNode;
+    }
+    if ((targetNode._markedDescendants || 0) > 0 && subtreeHasEarlierMark(targetNode, currentEpoch)) {
+      this._raiseMarkConflict(targetNode.nodeId, 'marked-descendant');
+    }
+    if (replacementNode) {
+      let reusedConflict = false;
+      walkAstValue(replacementNode, this.ast, (node, live) => {
+        if (!live || reusedConflict) return;
+        if (node.isMarked && (node._markEpoch ?? 0) < currentEpoch) reusedConflict = true;
+        let ancestor = node.parentNode;
+        while (ancestor) {
+          if (ancestor.isMarked && (ancestor._markEpoch ?? 0) < currentEpoch) reusedConflict = true;
+          ancestor = ancestor.parentNode;
+        }
+        if ((node._markedDescendants || 0) > 0 && subtreeHasEarlierMark(node, currentEpoch)) {
+          reusedConflict = true;
+        }
+      });
+      if (reusedConflict) this._raiseMarkConflict(targetNode.nodeId, 'reuses-marked-node');
+    }
+    const delta = computeBindingDelta(targetNode, replacementNode, this.ast);
+    const bindingKey = findBindingConflict(
+      delta.removed, delta.introduced, this._epochRemoved, this._epochIntroduced, currentEpoch);
+    if (bindingKey) this._raiseMarkConflict(targetNode.nodeId, `binding:${bindingKey}`);
+  }
+
+  /**
+   * Start or advance a mark epoch and return a rollback checkpoint.
+   *
+   * @return {{epoch: number, replacements: number, deletions: number}} Queue checkpoint.
+   */
+  beginMarkEpoch() {
+    if (!this._epochActive) {
+      this._epochActive = true;
+      this._markEpoch = 0;
+      this._epochRemoved = [];
+      this._epochIntroduced = [];
+      this._epochMarkDeltas = [];
+      this._epochRemoved[0] = new Set();
+      this._epochIntroduced[0] = new Set();
+      for (let i = 0; i < this.replacements.length; i++) {
+        const [target, replacement] = this.replacements[i];
+        target._markEpoch = 0;
+        adjustMarkedDescendants(target, 1);
+        const delta = computeBindingDelta(target, replacement, this.ast);
+        for (const key of delta.removed) this._epochRemoved[0].add(key);
+        for (const key of delta.introduced) this._epochIntroduced[0].add(key);
+        this._epochMarkDeltas.push({
+          node: target,
+          removed: delta.removed,
+          introduced: delta.introduced,
+        });
+      }
+      for (let i = 0; i < this.markedForDeletion.length; i++) {
+        const target = this.ast[this.markedForDeletion[i]];
+        if (!target) continue;
+        target._markEpoch = 0;
+        adjustMarkedDescendants(target, 1);
+        const delta = computeBindingDelta(target, undefined, this.ast);
+        for (const key of delta.removed) this._epochRemoved[0].add(key);
+        for (const key of delta.introduced) this._epochIntroduced[0].add(key);
+        this._epochMarkDeltas.push({
+          node: target,
+          removed: delta.removed,
+          introduced: delta.introduced,
+        });
+      }
+    }
+    this._markEpoch++;
+    this.markConflict = null;
+    return {
+      epoch: this._markEpoch,
+      replacements: this.replacements.length,
+      deletions: this.markedForDeletion.length,
+    };
+  }
+
+  /**
+   * Discard marks queued since a checkpoint and restore epoch bookkeeping.
+   *
+   * @param {{epoch: number, replacements: number, deletions: number}} checkpoint Epoch checkpoint.
+   * @return {number} Number of discarded marks.
+   */
+  rollbackMarkEpoch(checkpoint) {
+    if (!checkpoint) return 0;
+    let discarded = 0;
+    while (this.replacements.length > checkpoint.replacements) {
+      const [target] = this.replacements.pop();
+      this._unmarkRolledBackNode(target);
+      discarded++;
+    }
+    while (this.markedForDeletion.length > checkpoint.deletions) {
+      const nodeId = this.markedForDeletion.pop();
+      const target = this.ast[nodeId];
+      if (target) this._unmarkRolledBackNode(target);
+      discarded++;
+    }
+    if (this._epochMarkDeltas) {
+      this._epochMarkDeltas = this._epochMarkDeltas.filter(entry => entry.node.isMarked);
+    }
+    if (this._epochRemoved) this._epochRemoved[this._markEpoch] = new Set();
+    if (this._epochIntroduced) this._epochIntroduced[this._markEpoch] = new Set();
+    if (this._maxMarkedNodes !== undefined) {
+      this._markedNodesCount = Math.max(0, (this._markedNodesCount || 0) - discarded);
+    }
+    this.markConflict = null;
+    return discarded;
+  }
+
+  /**
+   * Clear mark flags and descendant counters for a rolled-back node.
+   *
+   * @param {ASTNode} target Node to unmark.
+   * @return {void}
+   */
+  _unmarkRolledBackNode(target) {
+    if (!target) return;
+    target.isMarked = false;
+    target.isMarkedForDeletion = false;
+    delete target._markEpoch;
+    adjustMarkedDescendants(target, -1);
+  }
+
+  /**
+   * Drop epoch tracking while leaving queued marks intact.
+   *
+   * @return {void}
+   */
+  endMarkEpochs() {
+    if (this._epochActive) {
+      for (let i = 0; i < this.replacements.length; i++) {
+        const target = this.replacements[i][0];
+        if (!target) continue;
+        delete target._markEpoch;
+        adjustMarkedDescendants(target, -1);
+      }
+      for (let i = 0; i < this.markedForDeletion.length; i++) {
+        const target = this.ast[this.markedForDeletion[i]];
+        if (!target) continue;
+        delete target._markEpoch;
+        adjustMarkedDescendants(target, -1);
+      }
+    }
+    this._epochActive = false;
+    this._markEpoch = 0;
+    this._epochRemoved = null;
+    this._epochIntroduced = null;
+    this._epochMarkDeltas = null;
+    this.markConflict = null;
   }
 
   /**
@@ -1145,7 +1403,7 @@ export class Arborist {
       throw new Error('Unable to finalize scopes from the current source.');
     }
 
-    this.ast = fullAst;
+    this._adoptAst(fullAst);
     this.script = script;
     this.options = fullOptions;
     return this;
@@ -1198,7 +1456,7 @@ export class Arborist {
     const restoreAst = () => {
       if (!astWasMutated && this.ast.length) return;
       const restoredAst = rebuildFlatAst(originalScript, originalSourceType, this.options);
-      if (restoredAst.length) this.ast = restoredAst;
+      if (restoredAst.length) this._adoptAst(restoredAst);
     };
     try {
       // The early return above makes this defensive guard effectively free,
@@ -1361,7 +1619,7 @@ export class Arborist {
           ast = rebuildFlatAst(script, updatedSourceType, this.options);
         }
         if (ast && ast.length) {
-          this.ast = ast;
+          this._adoptAst(ast);
           this.script = script;
         }
         else {

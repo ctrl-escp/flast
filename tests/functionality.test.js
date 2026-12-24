@@ -40,6 +40,7 @@ describe('Functionality tests', () => {
       'logger',
       'isDescendant',
       'getDescendantsOfType',
+      'MarkConflictError',
     ];
     const flast = await import(path.resolve(`${__dirname  }/../src/index.js`));
     for (const importName of availableImports) {
