@@ -38,6 +38,8 @@ describe('Functionality tests', () => {
       'applyIterativelyAsyncSafely',
       'applyChangesSafely',
       'logger',
+      'isDescendant',
+      'getDescendantsOfType',
     ];
     const flast = await import(path.resolve(`${__dirname  }/../src/index.js`));
     for (const importName of availableImports) {

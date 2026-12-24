@@ -53,13 +53,215 @@ function mayContainComments(inputCode) {
 function parseCode(inputCode, opts = {}) {
   const rootNode = parse(inputCode, {ecmaVersion, comment: true, range: true, ...opts});
   if (rootNode.tokens) attachComments(rootNode, rootNode.comments, rootNode.tokens);
+  else if (rootNode.comments?.length) {
+    attachComments(rootNode, rootNode.comments, synthesizeCommentNeighborTokens(inputCode, rootNode.comments));
+  }
   return rootNode;
 }
 
 const excludedParentKeys = new Set([
   'type', 'start', 'end', 'range', 'sourceType', 'comments', 'srcClosure', 'nodeId', 'leadingComments', 'trailingComments',
   'childNodes', 'parentNode', 'parentKey', 'scope', 'typeMap', 'lineage', 'ancestry', 'allScopes', 'tokens',
+  'lastDescendantId',
 ]);
+
+/**
+ * Shared ancestry getter. Walks parent links and returns a fresh id array.
+ *
+ * @this {ASTNode}
+ * @return {number[]} Ancestor node IDs from the root to the immediate parent.
+ */
+function getNodeAncestry() {
+  const ancestry = [];
+  let current = this.parentNode;
+  while (current) {
+    ancestry.push(current.nodeId);
+    current = current.parentNode;
+  }
+  ancestry.reverse();
+  return ancestry;
+}
+
+/**
+ * Install the shared non-enumerable ancestry getter on a detailed node.
+ *
+ * @param {ASTNode} node Node to decorate.
+ * @return {void}
+ */
+function defineNodeAncestry(node) {
+  Object.defineProperty(node, 'ancestry', {
+    configurable: true,
+    enumerable: false,
+    get: getNodeAncestry,
+  });
+}
+
+/**
+ * Assign lineage, sharing the parent array when the node stays in the same scope.
+ *
+ * @param {ASTNode} node Detailed node whose scope is already resolved.
+ * @return {void}
+ */
+function assignNodeLineage(node) {
+  const parent = node.parentNode;
+  const scopeId = node.scope.scopeId;
+  if (parent?.lineage) {
+    if (node.scope === parent.scope || parent.lineage.includes(scopeId)) {
+      node.lineage = parent.lineage;
+      return;
+    }
+    node.lineage = parent.lineage.concat(scopeId);
+    return;
+  }
+  node.lineage = [scopeId];
+}
+
+/**
+ * Report whether a source character is JavaScript whitespace.
+ *
+ * @param {string} ch Single source character.
+ * @return {boolean} Whether comment scanning should skip this character.
+ */
+function isCommentScanWhitespace(ch) {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v' ||
+    ch === '\u00a0' || ch === '\ufeff' || ch === '\u2028' || ch === '\u2029' || /\s/.test(ch);
+}
+
+/**
+ * Build the minimal token list needed to attach comments without a full lexer stream.
+ *
+ * Neighbor discovery is a single left-to-right and right-to-left sweep so
+ * consecutive comments stay linear in source length plus comment count.
+ *
+ * @param {string} inputCode Source text.
+ * @param {Array<{range?: number[], start?: number, end?: number}>} comments Parser comments.
+ * @return {Array<{range: number[]}>} Sorted 1-character neighbor tokens.
+ */
+function synthesizeCommentNeighborTokens(inputCode, comments) {
+  const normalized = comments.map(comment => ({
+    range: comment.range || [comment.start, comment.end],
+  })).sort((a, b) => a.range[0] - b.range[0]);
+  const before = new Array(normalized.length);
+  const after = new Array(normalized.length);
+
+  let lastCode = -1;
+  let commentIndex = 0;
+  for (let i = 0; i < inputCode.length;) {
+    if (commentIndex < normalized.length && i === normalized[commentIndex].range[0]) {
+      before[commentIndex] = lastCode;
+      i = normalized[commentIndex].range[1];
+      commentIndex++;
+      continue;
+    }
+    if (!isCommentScanWhitespace(inputCode[i])) lastCode = i;
+    i++;
+  }
+
+  let nextCode = -1;
+  commentIndex = normalized.length - 1;
+  for (let i = inputCode.length - 1; i >= 0;) {
+    if (commentIndex >= 0 && i === normalized[commentIndex].range[1] - 1) {
+      after[commentIndex] = nextCode;
+      i = normalized[commentIndex].range[0] - 1;
+      commentIndex--;
+      continue;
+    }
+    if (!isCommentScanWhitespace(inputCode[i])) nextCode = i;
+    i--;
+  }
+
+  const tokens = [];
+  const seen = new Set();
+  for (let i = 0; i < normalized.length; i++) {
+    const left = before[i];
+    const right = after[i];
+    if (left >= 0 && !seen.has(left)) {
+      seen.add(left);
+      tokens.push({range: [left, left + 1]});
+    }
+    if (right >= 0 && !seen.has(right)) {
+      seen.add(right);
+      tokens.push({range: [right, right + 1]});
+    }
+  }
+  tokens.sort((a, b) => a.range[0] - b.range[0]);
+  return tokens;
+}
+
+/**
+ * Fill lastDescendantId for every indexed node in one reverse pass.
+ *
+ * @param {ASTNode[]} allNodes Flat preorder AST.
+ * @return {void}
+ */
+function computeLastDescendantIds(allNodes) {
+  for (let i = allNodes.length - 1; i >= 0; i--) {
+    const node = allNodes[i];
+    let lastDescendantId = node.nodeId;
+    const children = node.childNodes || [];
+    for (let j = 0; j < children.length; j++) {
+      const childLast = children[j].lastDescendantId;
+      if (childLast > lastDescendantId) lastDescendantId = childLast;
+    }
+    node.lastDescendantId = lastDescendantId;
+  }
+}
+
+/**
+ * Report whether `node` is a proper descendant of `ancestor`.
+ *
+ * @example
+ * isDescendant(ast[4], ast[1]); // true when node 4 sits inside node 1
+ *
+ * @param {ASTNode|null|undefined} node Candidate descendant.
+ * @param {ASTNode|null|undefined} ancestor Candidate ancestor.
+ * @return {boolean} Whether `node` is strictly inside `ancestor`.
+ */
+function isDescendant(node, ancestor) {
+  if (!node || !ancestor || node === ancestor) return false;
+  if (Number.isInteger(node.nodeId) && Number.isInteger(ancestor.nodeId) &&
+    Number.isInteger(ancestor.lastDescendantId)) {
+    return node.nodeId > ancestor.nodeId && node.nodeId <= ancestor.lastDescendantId;
+  }
+  let current = node.parentNode;
+  while (current) {
+    if (current === ancestor) return true;
+    current = current.parentNode;
+  }
+  return false;
+}
+
+/**
+ * Collect typed descendants of `ancestor` using preorder subtree ranges.
+ *
+ * @example
+ * getDescendantsOfType(fn, 'Identifier'); // identifiers inside fn, excluding fn itself
+ *
+ * @param {ASTNode} ancestor Subtree root.
+ * @param {string} type ESTree node type to collect.
+ * @return {ASTNode[]} Matching descendants in nodeId order.
+ */
+function getDescendantsOfType(ancestor, type) {
+  if (!ancestor || typeof type !== 'string') return [];
+  let root = ancestor;
+  while (root.parentNode) root = root.parentNode;
+  const typedNodes = root.typeMap?.[type] || [];
+  if (!Number.isInteger(ancestor.nodeId) || !Number.isInteger(ancestor.lastDescendantId)) return [];
+  const startId = ancestor.nodeId + 1;
+  const endId = ancestor.lastDescendantId;
+  let low = 0;
+  let high = typedNodes.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (typedNodes[mid].nodeId < startId) low = mid + 1;
+    else high = mid;
+  }
+  const matches = [];
+  for (let i = low; i < typedNodes.length && typedNodes[i].nodeId <= endId; i++) {
+    matches.push(typedNodes[i]);
+  }
+  return matches;
+}
 
 const generateFlatASTDefaultOptions = {
   // Scope analysis dominates detailed parsing on large programs. Disable it
@@ -198,10 +400,16 @@ function generateCode(rootNode, opts = {}) {
 function generateRootNode(inputCode, opts = {}) {
   opts = resolveGenerateFlatASTOptions(opts);
   let parseOpts = opts.parseOpts || {};
-  if (!opts.retainTokens && !mayContainComments(inputCode)) {
-    // Comment attachment is the only reason a token stream is needed here.
-    // Avoiding both arrays reduces parse work and transient memory together.
-    parseOpts = {...parseOpts, comment: false, tokens: false};
+  if (!opts.retainTokens) {
+    if (!mayContainComments(inputCode)) {
+      // Comment attachment is the only reason a token stream is needed here.
+      // Avoiding both arrays reduces parse work and transient memory together.
+      parseOpts = {...parseOpts, comment: false, tokens: false};
+    } else {
+      // Keep comments, but synthesize neighbor tokens later instead of
+      // materializing the full lexer stream.
+      parseOpts = {...parseOpts, tokens: false};
+    }
   }
   let rootNode = null;
   try {
@@ -284,13 +492,9 @@ function indexNode(opts, rootNode, scopes, nodeId, node) {
 
   node.nodeId = nodeId;
   if (opts.detailed) {
-    node.ancestry = [...node.parentNode?.ancestry || []];
-    if (node.parentNode) node.ancestry.push(node.parentNode.nodeId);
+    defineNodeAncestry(node);
     node.scope = scopes[node.scopeId] || node.parentNode?.scope;
-    node.lineage = [...node.parentNode?.lineage || []];
-    if (!node.lineage.includes(node.scope.scopeId)) {
-      node.lineage.push(node.scope.scopeId);
-    }
+    assignNodeLineage(node);
   }
   // Avoid using a getter with a closure around source here, as the
   // memory requirement for a function per node is far greater than using
@@ -476,6 +680,7 @@ function extractNodesFromRoot(rootNode, opts, phaseTimings) {
       }
     }
   }
+  computeLastDescendantIds(allNodes);
   if (phaseTimings) {
     phaseTimings.flatteningAndDecoration = performance.now() - startedAt;
     startedAt = performance.now();
@@ -700,10 +905,15 @@ function getAllScopes(rootNode) {
 }
 
 export {
+  assignNodeLineage,
+  defineNodeAncestry,
   extractNodesFromRoot,
   generateCode,
   generateFlatAST,
   generateRootNode,
+  getDescendantsOfType,
+  isDescendant,
+  linkIdentifierRelations,
   mapIdentifierRelations,
   parseCode,
 };

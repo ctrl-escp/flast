@@ -231,6 +231,8 @@ export interface ASTNode {
   name?: string;
   /** Index of this node in the flat AST array. */
   nodeId?: number;
+  /** Largest `nodeId` in this node's subtree, equal to `nodeId` for leaves. */
+  lastDescendantId?: number;
   object?: ASTNode | null;
   operator?: string;
   optional?: boolean;
@@ -368,6 +370,12 @@ export function extractNodesFromRoot(rootNode: ASTRootNode, opts?: GenerateFlatA
 
 /** Attach bidirectional declaration/reference links to one identifier node. */
 export function mapIdentifierRelations(node: ASTNode, scopeVarMaps: ScopeVariableMapByScopeId): void;
+
+/** Report whether `node` is a proper descendant of `ancestor`. */
+export function isDescendant(node: ASTNode | null | undefined, ancestor: ASTNode | null | undefined): boolean;
+
+/** Collect typed descendants of `ancestor` using preorder subtree ranges. */
+export function getDescendantsOfType(ancestor: ASTNode, type: string): ASTNode[];
 
 /**
  * Run Arborist modifiers until a complete pass stops changing the source.

@@ -1,6 +1,6 @@
 import {logger} from './utils/logger.js';
 import {shouldUseNextMajorDefaults} from './utils/nextMajorDefaults.js';
-import {generateCode, generateFlatAST} from './flast.js';
+import {assignNodeLineage, defineNodeAncestry, generateCode, generateFlatAST} from './flast.js';
 
 /** @import {ASTNode, GenerateFlatASTOptions} from './types.d.ts' */
 
@@ -791,15 +791,11 @@ function applyCompactMetadata(snapshot, ast) {
   }
   for (let i = 0; i < ast.length; i++) {
     const node = ast[i];
-    const parent = node.parentNode;
     node.scope = scopes[snapshot.scopeIndexes[i]];
     // Basic parsing already proved the same preorder parent structure. Rebuild
-    // these derived arrays directly instead of retaining them in the snapshot.
-    node.ancestry = parent ? [...parent.ancestry, parent.nodeId] : [];
-    node.lineage = parent ? [...parent.lineage] : [];
-    // A node either inherits its parent's scope or enters one new child scope.
-    // Identity avoids rescanning the lineage array for every restored node.
-    if (!parent || node.scope !== parent.scope) node.lineage.push(node.scope.scopeId);
+    // derived ancestry and lineage from parent and scope links.
+    defineNodeAncestry(node);
+    assignNodeLineage(node);
   }
   const declarations = snapshot.declarations;
   if (snapshot.declarationsArePacked) {
