@@ -32,6 +32,12 @@ import {
   generateCode,
   generateRootNode,
   parseCode,
+  isDescendant,
+  getDescendantsOfType,
+  MarkConflictError,
+  hashScript,
+  createRunRecord,
+  releaseRunRecordAst,
 } from 'flast';
 ```
 
@@ -55,6 +61,7 @@ The main flAST entry point. Returns an ordered flat array of enriched nodes.
 - `scopeId`
 - `lineage`
 - `ancestry`
+- `lastDescendantId`
 
 ### Root-Only Properties
 - `typeMap`
@@ -71,9 +78,10 @@ The main flAST entry point. Returns an ordered flat array of enriched nodes.
 
 #### `retainTokens?: boolean`
 - Default: `true`
-- When `false`, parser tokens are released after comments are attached
+- When `false`, parser tokens are not retained after comments are attached
 - Sources with no possible comment marker skip token and comment allocation entirely when this is `false`
-- Detection includes line/block comments, hashbangs, and legacy HTML comments; ambiguous markers inside strings conservatively keep the rich parse path
+- Comment-bearing sources parse with `tokens: false` and attach comments from synthesized neighbor tokens
+- Detection includes line/block comments, hashbangs, and legacy HTML comments; ambiguous markers inside strings conservatively keep the comment parse path
 - Reduces retained AST memory while preserving attached comments; use the default if callers read `ast[0].tokens`
 - Planned breaking-version default: `false`; callers that need `ast[0].tokens` should set `retainTokens: true` explicitly
 
@@ -82,6 +90,7 @@ The main flAST entry point. Returns an ordered flat array of enriched nodes.
 - When `true`, replaces the internal `eslint-scope` graph with the documented scope, variable, and reference fields after identifier linking
 - Preserves `scopeId`, `type`, `block`, `upper`, `childScopes`, `variableScope`, variable identifiers, and resolved-reference links
 - Omits undocumented `eslint-scope` internals such as `set` and `through`; leave this disabled if an integration reads those fields
+- Do not enable `compactScopes` by default for general Arborist consumers that walk `scope.through`
 
 #### `alternateSourceTypeOnFailure?: boolean`
 - Default: `true`
@@ -89,6 +98,15 @@ The main flAST entry point. Returns an ordered flat array of enriched nodes.
 
 #### `parseOpts?: ParseCodeOptions`
 - Forwarded to Espree
+
+#### `inPlaceCommits?: boolean | 'verify'`
+- Default: `false`
+- When enabled, eligible replacement-only batches splice regenerated statement-list entries instead of reparsing the whole program
+- Never runs on raw constructor input; the first successful full rebuild marks the script as stable `escodegen` output
+- Falls back to a full rebuild for deletions, scope-changing edits, added references, same-line comments, and non-idempotent print shapes
+- `'verify'` rebuilds after every in-place commit and throws if the spliced tree disagrees with a full rebuild
+- A failed `'verify'` check restores the pre-commit script, AST, queues, and `inPlaceCommitCount`
+- Successful in-place commits increment `arborist.inPlaceCommitCount`
 
 #### `nextMajorDefaults?: boolean`
 - Enables planned breaking defaults for one operation
@@ -215,6 +233,8 @@ Every successful Arborist replacement updates `arb.script`, regardless of rebuil
 - Ignores a target when that node or one of its ancestors is already marked
 - Allows any number of sibling targets, including adjacent children of the same array
 - Distinguishes replacement marks from deletion marks when deciding whether a removable parent can be deleted
+- Successful marks are appended to `Arborist.getMarkLog(ast[0])`
+- Setting `node.isMarked = true` directly is unsupported and invisible to the mark log
 
 #### `replaceNode(targetNode, replacementNode)`
 - Queues a replacement without relying on an optional second argument
@@ -249,6 +269,28 @@ Every successful Arborist replacement updates `arb.script`, regardless of rebuil
 - Is a no-op that preserves AST identity when full scopes already exist
 - Swaps the AST and options only after a successful rebuild
 - Keeps later `applyChanges()` calls in full-scope mode
+
+#### `Arborist.getMarkLog(root)`
+- Returns `undefined` when `root` was never owned by an Arborist, including a bare `generateFlatAST` tree
+- Returns an append-only `ASTNode[]` otherwise, empty on a fresh or freshly rebuilt AST
+- Successful `markNode` / `replaceNode` / `deleteNode` calls append the marked node
+- Ignored marks, such as a target that already has a marked ancestor, are not appended
+- Rolled-back nodes remain in the array with `isMarked === false`, so callers must still check `entry.isMarked`
+- Direct `node.isMarked = true` is unsupported and invisible to the log
+
+#### `beginMarkEpoch()` / `rollbackMarkEpoch(checkpoint)` / `endMarkEpochs()`
+- `beginMarkEpoch()` starts or advances an epoch counter and returns `{epoch, replacements, deletions}`
+- While epochs are active, `markNode` raises `MarkConflictError` for conflicts against strictly earlier epochs
+- Conflict reasons are `marked-target`, `marked-ancestor`, `marked-descendant`, `reuses-marked-node`, and `binding:<key>`
+- The first conflict is also stored on `arborist.markConflict` as `{nodeId, reason}`
+- `rollbackMarkEpoch(checkpoint)` unmarks edits queued since the checkpoint, restores queue lengths, and returns the discarded count
+- `endMarkEpochs()` drops epoch tracking while leaving queued marks intact
+- Marks queued before the first `beginMarkEpoch()` are treated as epoch 0, including their binding deltas
+
+#### `MarkConflictError`
+- Thrown when a mark conflicts with an earlier epoch
+- `error.nodeId` is the conflicting target
+- `error.reason` is the conflict reason string
 
 ```js
 const arb = new Arborist(source, {
@@ -296,7 +338,7 @@ Each rejected record has:
 
 - `type`: `'replace'` or `'delete'`
 - `nodeId`: index on the **pre-apply** tree
-- `target`: that original `ASTNode` (`type`, `src`, `parentKey`, …)
+- `target`: that original `ASTNode` (`type`, `src`, `parentKey`, ...)
 - `replacement`: queued replacement, only for replaces
 - `error`: generate/parse message, an interaction note, or a skip reason
 - `modifier` / `iteration`: set only by the iterative safely wrappers
@@ -394,6 +436,7 @@ across calls. `{resetIterationsCounter: true}` will reprint that call from
 
 - `mode: 'sequential'` is the current default. It rebuilds after each modifier, so a later modifier sees the earlier modifier's regenerated AST.
 - `mode: 'batch'` runs every modifier against one working AST and rebuilds once at the end of the pass. Use it for independent modifiers that can queue their edits together.
+- `mode: 'guarded'` queues modifiers in mark epochs, defers conflicts, and commits combined rebuilds per round while matching sequential output. Independent modifiers usually share one rebuild; overlapping or conflicting modifiers add deferred rounds, and a rejected combined commit is replayed sequentially.
 - Batch mode throws if a modifier returns a different Arborist while the current one has pending edits. Use sequential mode for that pipeline so edits are never discarded.
 - Ordinary modifier exceptions are logged when enabled and do not prevent later modifiers from running.
 
@@ -408,6 +451,24 @@ when behavior must remain stable across that release.
 - Later transforms can still run even if an earlier one throws
 - `maxMarkedNodes` stops a modifier at the cap without discarding its queue
 - Use `applyIterativelySafely` when a modifier may queue some invalid edits and the rest should still apply
+- Pass `runRecord` from `createRunRecord()` to skip proven no-ops and reuse the previous final AST. Call `releaseRunRecordAst(record)` when a one-shot pipeline is done so the retained tree can be collected
+- Do not mutate shared `node.lineage` arrays; nodes in the same scope share one array reference
+
+### Guarded callbacks
+- `onGuardedStats(stats)` receives `{rounds, deferred, commits, replays}` after each guarded pass
+- `onGuardedConflict(conflict)` receives `{modifier, nodeId, reason}` for the first conflict that deferred a modifier
+
+### Run records
+`hashScript(script)` returns a compact browser-safe version key. `createRunRecord()` returns `{versions, stats, order, handoff}` with `stats.skipped`, `stats.recorded`, and `stats.reusedAsts`.
+
+A modifier is recorded as a no-op, and later skipped, only when:
+- the queue was empty before it ran
+- it did not throw
+- it left the script unchanged, including a sole rejected commit that restored the same script
+
+The cache key includes the modifier function, `mode`, and effective `maxMarkedNodes`. Pending marks disable both reads and writes.
+
+When a call finishes with a clean tree whose script equals the returned source, the final Arborist is stored on the record. The next call reuses that tree only when the input script and serialized `arboristOptions` match. The handoff is consumed once. `releaseRunRecordAst(record)` drops the retained AST.
 
 ## `applyIterativelySafely(script, funcs, options?)`
 Same arguments, modes, and `maxMarkedNodes` behavior as `applyIteratively`. Each sequential (or batch) commit uses `applyChangesSafely` instead of atomic `applyChanges()`.
@@ -535,7 +596,7 @@ Parses JavaScript with Espree and returns the parser root node.
 
 ### Notes
 - flAST enables comment and range support.
-- Comments are attached when tokens are available.
+- Comments are attached when tokens are available, or from synthesized neighbor tokens when comments exist and tokens do not.
 - Use this when you want parser output directly rather than flAST's flat representation.
 
 ## Node Metadata Cheat Sheet
@@ -553,6 +614,7 @@ Parses JavaScript with Espree and returns the parser root node.
 
 ### Identity
 - `nodeId`
+- `lastDescendantId`
 - `type`
 
 ### Scope And Symbol Info

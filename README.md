@@ -26,6 +26,7 @@ flAST turns JavaScript into a single flat array of nodes, then enriches those no
 - Browse nodes by their type, like `ast[0].typeMap.Identifier`, `BinaryExpression`, `CallExpression`, and more.
 - Follow identifier declarations and references via `declNode` and `references`.
 - Track lexical context with `scope`, `scopeId`, `ancestry`, and `lineage`.
+- Answer subtree containment with `lastDescendantId`, `isDescendant`, and `getDescendantsOfType`.
 - Safely replace or delete nodes with `Arborist`.
 - Run multi-pass transforms with `applyIteratively`.
 
@@ -349,7 +350,7 @@ numeric third argument is also planned to become options-only.
 - Re-parse or rely on `applyChanges()` / `applyIteratively()` whenever correctness matters.
 - Treat `detailed: false` as a performance mode for cases where you do not need scope or identifier metadata.
 - Use `retainTokens: false` when attached comments are needed but callers do not inspect `ast[0].tokens`; sources without possible comment markers then avoid allocating lexer arrays entirely, and Arborist preserves this option across rebuilds.
-- Use `compactScopes: true` when callers only need flAST's documented scope relationships, not additional `eslint-scope` internals such as `set` or `through`.
+- Use `compactScopes: true` when callers only need flAST's documented scope relationships, not additional `eslint-scope` internals such as `set` or `through`. Leave it disabled when a consumer reads `scope.through`.
 - Call `arb.finalizeScopes()` after compact editing only when a consumer needs raw `eslint-scope` internals. It performs one full rebuild and keeps later edits in full-scope mode.
 - Arborist can reuse compact scope metadata for verified literal and operator-only replacements. It always regenerates source and reparses the structural AST; unsupported mutations fall back to full scope analysis.
 
@@ -382,7 +383,12 @@ See the dedicated guide: [docs/structure-detection.md](docs/structure-detection.
 - By default, flAST will retry parsing as `sourceType: 'script'` if parsing as a module fails in a compatible way.
 - `detailed: false` removes scope, ancestry, and identifier relationship metadata.
 - `includeSrc: false` skips storing `src` on nodes.
-- `retainTokens: false` releases parser tokens after comment attachment to reduce retained memory.
+- `retainTokens: false` attaches comments without retaining parser tokens. Comment-bearing sources skip the full token stream and use synthesized neighbor tokens.
+- `inPlaceCommits: true` splices eligible replacement batches; `'verify'` checks each splice against a full rebuild.
+- `mode: 'guarded'` defers conflicting modifiers and rebuilds once per successful round, with extra rounds when edits overlap.
+- `createRunRecord()` skips proven no-op modifiers. Call `releaseRunRecordAst(record)` after a one-shot pipeline so the retained AST can be collected.
+- Once an Arborist owns an AST, set marks through `markNode` / `replaceNode` / `deleteNode`. Direct `node.isMarked = true` is invisible to `Arborist.getMarkLog`.
+- Do not `.push()` or `.pop()` on `node.lineage`; nodes in the same scope share one array.
 - `compactScopes: true` releases undocumented `eslint-scope` internals after projecting the documented scope and identifier relationships.
 - The next breaking release is expected to make `retainTokens: false` the default; set `retainTokens: true` explicitly if your integration reads `ast[0].tokens`.
 - Preview the planned defaults with `{nextMajorDefaults: true}` or `FLAST_NEXT_MAJOR_DEFAULTS=1`. Explicit options override the preview, and `{nextMajorDefaults: false}` disables the environment flag for one operation.

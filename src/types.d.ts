@@ -28,10 +28,32 @@ export interface GenerateFlatASTOptions {
   parseOpts?: ParseCodeOptions;
   /** Preview compact scopes and token-free ASTs for this operation. */
   nextMajorDefaults?: boolean;
+  /**
+   * Apply eligible replacement batches by splicing regenerated statement-list
+   * entries instead of reparsing the whole program. `'verify'` rebuilds after
+   * every in-place commit, asserts equality, and restores the pre-commit tree
+   * if the comparison fails. @default false
+   */
+  inPlaceCommits?: boolean | 'verify';
 }
 
 /** Rebuild strategy used by {@link applyIteratively}. */
-export type ApplyIterativelyMode = 'batch' | 'sequential';
+export type ApplyIterativelyMode = 'batch' | 'sequential' | 'guarded';
+
+/** Bounded cache of proven no-op modifier runs and an optional final AST handoff. */
+export interface RunRecord {
+  versions: Map<string, Map<Function, Set<string>>>;
+  stats: {
+    skipped: number;
+    recorded: number;
+    reusedAsts: number;
+  };
+  order: string[];
+  handoff: {
+    arborist: Arborist;
+    optionsKey: string;
+  } | null;
+}
 
 /**
  * Controls iterative mutation passes.
@@ -52,7 +74,7 @@ export interface ApplyIterativelyOptions {
    * module-level counter; see `applyIteratively` docs.
    */
   currentIteration?: number;
-  /** Rebuild once per modifier or once per complete pass. @default 'sequential' */
+  /** Rebuild once per modifier, once per pass, or in guarded epoch rounds. @default 'sequential' */
   mode?: ApplyIterativelyMode;
   /** Options used to construct the initial Arborist. */
   arboristOptions?: GenerateFlatASTOptions;
@@ -60,6 +82,16 @@ export interface ApplyIterativelyOptions {
   maxMarkedNodes?: number;
   /** Test planned breaking defaults without changing current global defaults. */
   nextMajorDefaults?: boolean;
+  /**
+   * Optional cache used to skip proven no-ops and reuse the previous final AST.
+   * Reads and writes require a clean queue, a non-throwing modifier, and an
+   * unchanged script. The key includes `mode` and the effective `maxMarkedNodes`.
+   */
+  runRecord?: RunRecord;
+  /** Receives guarded-mode round statistics after each pass. */
+  onGuardedStats?: (stats: {rounds: number; deferred: number; commits: number; replays: number}) => void;
+  /** Receives the first conflict that deferred a guarded modifier. */
+  onGuardedConflict?: (conflict: {modifier: string; nodeId: number; reason: string}) => void;
 }
 
 /** Cloneable Arborist session: script, options, and queued marks as node IDs. */
@@ -176,7 +208,10 @@ export interface ASTNode {
   alternate?: ASTNode | null;
   /** Root-only map of normalized scopes keyed by scope ID. */
   allScopes?: ASTAllScopes;
-  /** Ancestor node IDs, ordered from the root to the direct parent. */
+  /**
+   * Ancestor node IDs, ordered from the root to the direct parent.
+   * Detailed nodes expose this as a non-enumerable getter that returns a fresh array.
+   */
   ancestry?: number[];
   argument?: ASTNode | null;
   arguments?: ASTNode[];
@@ -231,6 +266,8 @@ export interface ASTNode {
   name?: string;
   /** Index of this node in the flat AST array. */
   nodeId?: number;
+  /** Largest `nodeId` in this node's subtree, equal to `nodeId` for leaves. */
+  lastDescendantId?: number;
   object?: ASTNode | null;
   operator?: string;
   optional?: boolean;
@@ -310,6 +347,10 @@ export class Arborist {
   options: GenerateFlatASTOptions;
   /** Shared logger instance. */
   logger: typeof logger;
+  /** First mark-epoch conflict recorded on this session, if any. */
+  markConflict: {nodeId: number; reason: string} | null;
+  /** Number of successful in-place commits on this session. */
+  inPlaceCommitCount: number;
 
   /** Construct from source or an existing flat AST. */
   constructor(scriptOrFlatAstArr: string | ASTNode[], options?: GenerateFlatASTOptions);
@@ -333,6 +374,25 @@ export class Arborist {
   applyChanges(): number;
   /** Replace compact scope metadata with one authoritative full-scope rebuild. */
   finalizeScopes(): this;
+  /**
+   * Return the append-only mark log for a root owned by an Arborist.
+   * Bare `generateFlatAST` trees return `undefined`. Rolled-back entries stay
+   * in the array with `isMarked === false`.
+   */
+  static getMarkLog(root: ASTNode): ASTNode[] | undefined;
+  /** Start or advance a mark epoch and return a rollback checkpoint. */
+  beginMarkEpoch(): {epoch: number; replacements: number; deletions: number};
+  /** Discard marks queued since a checkpoint. */
+  rollbackMarkEpoch(checkpoint: {epoch: number; replacements: number; deletions: number}): number;
+  /** Drop epoch tracking while leaving queued marks intact. */
+  endMarkEpochs(): void;
+}
+
+/** Thrown when a mark conflicts with an earlier mark epoch. */
+export class MarkConflictError extends Error {
+  nodeId: number;
+  reason: string;
+  constructor(nodeId: number, reason: string);
 }
 
 /**
@@ -368,6 +428,27 @@ export function extractNodesFromRoot(rootNode: ASTRootNode, opts?: GenerateFlatA
 
 /** Attach bidirectional declaration/reference links to one identifier node. */
 export function mapIdentifierRelations(node: ASTNode, scopeVarMaps: ScopeVariableMapByScopeId): void;
+
+/** Report whether `node` is a proper descendant of `ancestor`. */
+export function isDescendant(node: ASTNode | null | undefined, ancestor: ASTNode | null | undefined): boolean;
+
+/** Collect typed descendants of `ancestor` using preorder subtree ranges. */
+export function getDescendantsOfType(ancestor: ASTNode, type: string): ASTNode[];
+
+/** Build a compact browser-safe version key for a script string. */
+export function hashScript(script: string): string;
+
+/**
+ * Create a bounded run record for skipping proven no-op modifiers.
+ * The record also holds an optional final-tree handoff for the next call.
+ */
+export function createRunRecord(): RunRecord;
+
+/**
+ * Drop a retained Arborist from a run record so a one-shot pipeline can
+ * release the flat AST.
+ */
+export function releaseRunRecordAst(record: RunRecord | null | undefined): void;
 
 /**
  * Run Arborist modifiers until a complete pass stops changing the source.
