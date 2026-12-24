@@ -31,7 +31,22 @@ export interface GenerateFlatASTOptions {
 }
 
 /** Rebuild strategy used by {@link applyIteratively}. */
-export type ApplyIterativelyMode = 'batch' | 'sequential';
+export type ApplyIterativelyMode = 'batch' | 'sequential' | 'guarded';
+
+/** Bounded cache of proven no-op modifier runs and an optional final AST handoff. */
+export interface RunRecord {
+  versions: Map<string, Map<Function, Set<string>>>;
+  stats: {
+    skipped: number;
+    recorded: number;
+    reusedAsts: number;
+  };
+  order: string[];
+  handoff: {
+    arborist: Arborist;
+    optionsKey: string;
+  } | null;
+}
 
 /**
  * Controls iterative mutation passes.
@@ -52,7 +67,7 @@ export interface ApplyIterativelyOptions {
    * module-level counter; see `applyIteratively` docs.
    */
   currentIteration?: number;
-  /** Rebuild once per modifier or once per complete pass. @default 'sequential' */
+  /** Rebuild once per modifier, once per pass, or in guarded epoch rounds. @default 'sequential' */
   mode?: ApplyIterativelyMode;
   /** Options used to construct the initial Arborist. */
   arboristOptions?: GenerateFlatASTOptions;
@@ -60,6 +75,16 @@ export interface ApplyIterativelyOptions {
   maxMarkedNodes?: number;
   /** Test planned breaking defaults without changing current global defaults. */
   nextMajorDefaults?: boolean;
+  /**
+   * Optional cache used to skip proven no-ops and reuse the previous final AST.
+   * Reads and writes require a clean queue, a non-throwing modifier, and an
+   * unchanged script. The key includes `mode` and the effective `maxMarkedNodes`.
+   */
+  runRecord?: RunRecord;
+  /** Receives guarded-mode round statistics after each pass. */
+  onGuardedStats?: (stats: {rounds: number; deferred: number; commits: number; replays: number}) => void;
+  /** Receives the first conflict that deferred a guarded modifier. */
+  onGuardedConflict?: (conflict: {modifier: string; nodeId: number; reason: string}) => void;
 }
 
 /** Cloneable Arborist session: script, options, and queued marks as node IDs. */
@@ -176,7 +201,10 @@ export interface ASTNode {
   alternate?: ASTNode | null;
   /** Root-only map of normalized scopes keyed by scope ID. */
   allScopes?: ASTAllScopes;
-  /** Ancestor node IDs, ordered from the root to the direct parent. */
+  /**
+   * Ancestor node IDs, ordered from the root to the direct parent.
+   * Detailed nodes expose this as a non-enumerable getter that returns a fresh array.
+   */
   ancestry?: number[];
   argument?: ASTNode | null;
   arguments?: ASTNode[];
@@ -397,6 +425,21 @@ export function isDescendant(node: ASTNode | null | undefined, ancestor: ASTNode
 
 /** Collect typed descendants of `ancestor` using preorder subtree ranges. */
 export function getDescendantsOfType(ancestor: ASTNode, type: string): ASTNode[];
+
+/** Build a compact browser-safe version key for a script string. */
+export function hashScript(script: string): string;
+
+/**
+ * Create a bounded run record for skipping proven no-op modifiers.
+ * The record also holds an optional final-tree handoff for the next call.
+ */
+export function createRunRecord(): RunRecord;
+
+/**
+ * Drop a retained Arborist from a run record so a one-shot pipeline can
+ * release the flat AST.
+ */
+export function releaseRunRecordAst(record: RunRecord | null | undefined): void;
 
 /**
  * Run Arborist modifiers until a complete pass stops changing the source.

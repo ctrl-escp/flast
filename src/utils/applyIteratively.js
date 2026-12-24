@@ -2,13 +2,20 @@ import {Arborist, ModifierRunLimitError} from '../arborist.js';
 import {applyChangesSafely} from './applyChangesSafely.js';
 import {logger} from './logger.js';
 import {shouldUseNextMajorDefaults} from './nextMajorDefaults.js';
+import {
+  hashScript,
+  hasRecordedNoop,
+  recordNoop,
+  runRecordSettingsKey,
+  serializeArboristOptions,
+} from './runRecord.js';
 
 /**
  * @typedef {object} ApplyIterativelyOptions
  * @property {number} [maxIterations=500] Maximum complete passes.
  * @property {number} [currentIteration] Zero-based completed-iteration offset for logs and the remaining maxIterations budget.
  * @property {number} [maxMarkedNodes] Default mark cap for modifiers that omit `fn.maxMarkedNodes`.
- * @property {'batch'|'sequential'} [mode='sequential'] Rebuild strategy.
+ * @property {'batch'|'sequential'|'guarded'} [mode='sequential'] Rebuild strategy.
  * @property {import('../types.d.ts').GenerateFlatASTOptions} [arboristOptions] Initial Arborist options.
  * @property {boolean} [nextMajorDefaults] Test the planned breaking defaults.
  *
@@ -19,7 +26,7 @@ import {shouldUseNextMajorDefaults} from './nextMajorDefaults.js';
  */
 
 const defaultMaxIterations = 500;
-const iterativeModes = new Set(['batch', 'sequential']);
+const iterativeModes = new Set(['batch', 'sequential', 'guarded']);
 const applyIterativelyWorkerUrl = new URL('./applyIterativelyWorker.js', import.meta.url);
 
 /**
@@ -90,7 +97,11 @@ function normalizeApplyOptions(value) {
     throw new RangeError('currentIteration must be a non-negative safe integer.');
   }
   if (!iterativeModes.has(mode)) {
-    throw new RangeError(`Unknown applyIteratively mode "${mode}". Expected "batch" or "sequential".`);
+    throw new RangeError(`Unknown applyIteratively mode "${mode}". Expected "batch", "sequential", or "guarded".`);
+  }
+  if (options.runRecord !== undefined &&
+    (!options.runRecord || typeof options.runRecord !== 'object' || !options.runRecord.versions)) {
+    throw new TypeError('runRecord must be an object created by createRunRecord().');
   }
   if (options.arboristOptions !== undefined &&
     (!options.arboristOptions || typeof options.arboristOptions !== 'object' ||
@@ -105,6 +116,9 @@ function normalizeApplyOptions(value) {
     maxMarkedNodes,
     mode,
     arboristOptions: {...arboristDefaults, ...options.arboristOptions},
+    runRecord: options.runRecord,
+    onGuardedStats: options.onGuardedStats,
+    onGuardedConflict: options.onGuardedConflict,
   };
 }
 
@@ -189,16 +203,22 @@ function runModifier(arborist, modifier, iteration, defaultMaxMarkedNodes) {
   const startTime = debugEnabled ? Date.now() : 0;
   const maxMarkedNodes = resolveMaxMarkedNodes(modifier, defaultMaxMarkedNodes);
   setMarkLimit(arborist, maxMarkedNodes);
+  runModifier.threw = false;
   try {
     if (debugEnabled) logger.debug(`\t[!] Running ${modifierName}...`);
     const result = modifier(arborist);
     if (!result || typeof result.getNumberOfChanges !== 'function' || !Array.isArray(result.ast)) {
       throw new TypeError(`Modifier "${modifierName}" must return an Arborist.`);
     }
+    runModifier.threw = false;
     return result;
   } catch (error) {
     if (error instanceof BatchCompatibilityError) throw error;
-    if (error instanceof ModifierRunLimitError) return arborist;
+    if (error instanceof ModifierRunLimitError) {
+      runModifier.threw = false;
+      return arborist;
+    }
+    runModifier.threw = true;
     if (errorEnabled) {
       logger.error(`[-] Error in ${modifierName} (iteration #${iteration + 1}): ${error}\n${error.stack}`);
     }
@@ -336,6 +356,7 @@ async function runModifierInWorker(arborist, modifier, iteration, defaultMaxMark
   const {Worker} = await import('node:worker_threads');
   const modifierName = modifier.name || '<anonymous>';
   const maxMarkedNodes = resolveMaxMarkedNodes(modifier, defaultMaxMarkedNodes);
+  runModifier.threw = false;
   return new Promise(resolve => {
     const worker = new Worker(applyIterativelyWorkerUrl, {type: 'module'});
     let settled = false;
@@ -346,7 +367,10 @@ async function runModifierInWorker(arborist, modifier, iteration, defaultMaxMark
       worker.terminate();
       resolve(result);
     };
-    const timer = setTimeout(() => finish(arborist), maxRunTimeMs);
+    const timer = setTimeout(() => {
+      runModifier.threw = true;
+      finish(arborist);
+    }, maxRunTimeMs);
     worker.on('message', message => {
       if (message.type === 'mark') {
         const node = arborist.ast[message.nodeId];
@@ -365,6 +389,7 @@ async function runModifierInWorker(arborist, modifier, iteration, defaultMaxMark
         if (isLogEnabled(logger.logLevels.ERROR)) {
           logger.error(`[-] Error in ${modifierName} (iteration #${iteration + 1}): ${message.message}\n${message.stack}`);
         }
+        runModifier.threw = true;
         finish(arborist);
       }
     });
@@ -372,6 +397,7 @@ async function runModifierInWorker(arborist, modifier, iteration, defaultMaxMark
       if (isLogEnabled(logger.logLevels.ERROR)) {
         logger.error(`[-] Error in ${modifierName} (iteration #${iteration + 1}): ${error}\n${error.stack}`);
       }
+      runModifier.threw = true;
       finish(arborist);
     });
     worker.postMessage({
@@ -380,6 +406,453 @@ async function runModifierInWorker(arborist, modifier, iteration, defaultMaxMark
       maxMarkedNodes,
     });
   });
+}
+
+/**
+ * Create or reuse an Arborist for one iterative call.
+ *
+ * @param {string} script Input source.
+ * @param {object} arboristOptions Arborist construction options.
+ * @param {object|undefined} runRecord Optional run record.
+ * @return {Arborist} Session for this call.
+ */
+function createArboristForRun(script, arboristOptions, runRecord) {
+  if (runRecord?.handoff) {
+    const handoff = runRecord.handoff;
+    runRecord.handoff = null;
+    if (handoff.arborist?.script === script &&
+      handoff.optionsKey === serializeArboristOptions(arboristOptions) &&
+      handoff.arborist.getNumberOfChanges() === 0 &&
+      handoff.arborist.ast?.length) {
+      runRecord.stats.reusedAsts++;
+      return handoff.arborist;
+    }
+  }
+  return new Arborist(script, arboristOptions);
+}
+
+/**
+ * Store the final Arborist for the next call when the tree is clean.
+ *
+ * @param {object|undefined} runRecord Optional run record.
+ * @param {Arborist} arborist Final session.
+ * @param {string} returnedScript Script returned to the caller.
+ * @param {object} arboristOptions Options used for this call.
+ * @return {void}
+ */
+function storeRunRecordHandoff(runRecord, arborist, returnedScript, arboristOptions) {
+  if (!runRecord) return;
+  if (arborist?.script === returnedScript && arborist.getNumberOfChanges() === 0 && arborist.ast?.length) {
+    runRecord.handoff = {
+      arborist,
+      optionsKey: serializeArboristOptions(arboristOptions),
+    };
+    return;
+  }
+  runRecord.handoff = null;
+}
+
+/**
+ * Skip a modifier when a run record already proved it is a no-op.
+ *
+ * @param {object|undefined} runRecord Optional run record.
+ * @param {Arborist} arborist Current session.
+ * @param {Function} modifier Modifier function.
+ * @param {string} mode Iterative mode.
+ * @param {number|undefined} defaultMaxMarkedNodes Options-level mark cap.
+ * @return {boolean} Whether the modifier should be skipped.
+ */
+function shouldSkipRecordedModifier(runRecord, arborist, modifier, mode, defaultMaxMarkedNodes) {
+  if (!runRecord || arborist.getNumberOfChanges() !== 0) return false;
+  const settingsKey = runRecordSettingsKey(mode, resolveMaxMarkedNodes(modifier, defaultMaxMarkedNodes));
+  if (!hasRecordedNoop(runRecord, hashScript(arborist.script), modifier, settingsKey)) return false;
+  runRecord.stats.skipped++;
+  return true;
+}
+
+/**
+ * Record a clean-tree no-op when the modifier left the script unchanged.
+ *
+ * @param {object|undefined} runRecord Optional run record.
+ * @param {Arborist} arborist Session after the modifier and any immediate commit.
+ * @param {Function} modifier Modifier function.
+ * @param {string} mode Iterative mode.
+ * @param {number|undefined} defaultMaxMarkedNodes Options-level mark cap.
+ * @param {number} pendingBefore Queue length before the modifier ran.
+ * @param {string} scriptBefore Script before the modifier ran.
+ * @param {boolean} threw Whether the modifier threw.
+ * @return {void}
+ */
+function maybeRecordModifierNoop(runRecord, arborist, modifier, mode, defaultMaxMarkedNodes,
+  pendingBefore, scriptBefore, threw) {
+  if (!runRecord || pendingBefore !== 0 || threw) return;
+  if (arborist.getNumberOfChanges() !== 0) return;
+  if (arborist.script !== scriptBefore) return;
+  const settingsKey = runRecordSettingsKey(mode, resolveMaxMarkedNodes(modifier, defaultMaxMarkedNodes));
+  recordNoop(runRecord, hashScript(scriptBefore), modifier, settingsKey);
+}
+
+/**
+ * Record a sole batch contributor after a rejected combined commit.
+ *
+ * @param {object} options Normalized iterative options.
+ * @param {Arborist} arborist Session after the batch commit.
+ * @param {string} mode Iterative mode.
+ * @param {number|undefined} maxMarkedNodes Options-level mark cap.
+ * @param {{applied: number}} batch Batch commit result.
+ * @param {Array<{modifier: Function, threw: boolean, pendingBefore: number, scriptBefore: string}>} contributors Batch contributors.
+ * @return {void}
+ */
+function maybeRecordBatchRejection(options, arborist, mode, maxMarkedNodes, batch, contributors) {
+  if (mode !== 'batch' || batch.applied !== 0 || contributors.length !== 1) return;
+  const entry = contributors[0];
+  maybeRecordModifierNoop(
+    options.runRecord, arborist, entry.modifier, mode, maxMarkedNodes,
+    entry.pendingBefore, entry.scriptBefore, entry.threw);
+}
+
+/**
+ * Stamp and collect rejected records from a guarded commit.
+ *
+ * @param {object[]} target Accumulator.
+ * @param {object[]} source Rejected records.
+ * @param {number} passNumber One-based pass number.
+ * @param {string} [modifierName] Optional modifier attribution.
+ * @return {void}
+ */
+function collectGuardedRejected(target, source, passNumber, modifierName) {
+  for (let i = 0; i < source.length; i++) {
+    if (modifierName) source[i].modifier = modifierName;
+    source[i].iteration = passNumber;
+    target.push(source[i]);
+  }
+}
+
+/**
+ * Commit a guarded queue, replaying contributors when a combined commit fails.
+ *
+ * @param {Arborist} arborist Session with queued edits.
+ * @param {Array<{modifier: Function, threw: boolean, pendingBefore: number, scriptBefore: string}>} contributors Round contributors.
+ * @param {boolean} safely Whether to isolate invalid commits.
+ * @param {number} passNumber One-based pass number.
+ * @param {object} stats Guarded stats accumulator.
+ * @param {object[]} rejected Rejected-record accumulator.
+ * @param {object} options Normalized iterative options.
+ * @param {number|undefined} maxMarkedNodes Options-level mark cap.
+ * @param {(session: Arborist, modifier: Function) => Arborist} invoke Modifier runner.
+ * @return {{arborist: Arborist, changes: number, empty: boolean}} Flush result.
+ */
+function flushGuardedQueue(arborist, contributors, safely, passNumber, stats, rejected, options,
+  maxMarkedNodes, invoke) {
+  const pending = arborist.getNumberOfChanges();
+  if (!pending) {
+    contributors.length = 0;
+    return {arborist, changes: 0, empty: false};
+  }
+  const commit = commitQueuedChanges(arborist, safely);
+  stats.commits++;
+  if (safely) collectGuardedRejected(rejected, commit.rejected, passNumber);
+  let changes = 0;
+  if (commit.applied === 0 && pending > 0 && contributors.length > 1) {
+    stats.replays++;
+    for (let i = 0; i < contributors.length; i++) {
+      const entry = contributors[i];
+      arborist = invoke(arborist, entry.modifier);
+      if (!arborist.ast?.length) {
+        contributors.length = 0;
+        return {arborist, changes, empty: true};
+      }
+      if (arborist.getNumberOfChanges()) {
+        const replayCommit = commitQueuedChanges(arborist, safely);
+        changes += replayCommit.applied;
+        if (safely) {
+          collectGuardedRejected(
+            rejected, replayCommit.rejected, passNumber, entry.modifier.name || '<anonymous>');
+        }
+      }
+    }
+  } else {
+    changes += commit.applied;
+    if (commit.applied === 0 && contributors.length === 1) {
+      const entry = contributors[0];
+      maybeRecordModifierNoop(
+        options.runRecord, arborist, entry.modifier, 'guarded', maxMarkedNodes,
+        entry.pendingBefore, entry.scriptBefore, entry.threw);
+    }
+  }
+  contributors.length = 0;
+  return {arborist, changes, empty: !arborist.ast?.length};
+}
+
+/**
+ * Async counterpart of {@link flushGuardedQueue}.
+ *
+ * @param {Arborist} arborist Session with queued edits.
+ * @param {Array<{modifier: Function, threw: boolean, pendingBefore: number, scriptBefore: string}>} contributors Round contributors.
+ * @param {boolean} safely Whether to isolate invalid commits.
+ * @param {number} passNumber One-based pass number.
+ * @param {object} stats Guarded stats accumulator.
+ * @param {object[]} rejected Rejected-record accumulator.
+ * @param {object} options Normalized iterative options.
+ * @param {number|undefined} maxMarkedNodes Options-level mark cap.
+ * @param {(session: Arborist, modifier: Function) => Promise<Arborist>} invoke Modifier runner.
+ * @return {Promise<{arborist: Arborist, changes: number, empty: boolean}>} Flush result.
+ */
+async function flushGuardedQueueAsync(arborist, contributors, safely, passNumber, stats, rejected,
+  options, maxMarkedNodes, invoke) {
+  const pending = arborist.getNumberOfChanges();
+  if (!pending) {
+    contributors.length = 0;
+    return {arborist, changes: 0, empty: false};
+  }
+  const commit = commitQueuedChanges(arborist, safely);
+  stats.commits++;
+  if (safely) collectGuardedRejected(rejected, commit.rejected, passNumber);
+  let changes = 0;
+  if (commit.applied === 0 && pending > 0 && contributors.length > 1) {
+    stats.replays++;
+    for (let i = 0; i < contributors.length; i++) {
+      const entry = contributors[i];
+      arborist = await invoke(arborist, entry.modifier);
+      if (!arborist.ast?.length) {
+        contributors.length = 0;
+        return {arborist, changes, empty: true};
+      }
+      if (arborist.getNumberOfChanges()) {
+        const replayCommit = commitQueuedChanges(arborist, safely);
+        changes += replayCommit.applied;
+        if (safely) {
+          collectGuardedRejected(
+            rejected, replayCommit.rejected, passNumber, entry.modifier.name || '<anonymous>');
+        }
+      }
+    }
+  } else {
+    changes += commit.applied;
+    if (commit.applied === 0 && contributors.length === 1) {
+      const entry = contributors[0];
+      maybeRecordModifierNoop(
+        options.runRecord, arborist, entry.modifier, 'guarded', maxMarkedNodes,
+        entry.pendingBefore, entry.scriptBefore, entry.threw);
+    }
+  }
+  contributors.length = 0;
+  return {arborist, changes, empty: !arborist.ast?.length};
+}
+
+/**
+ * Run one guarded pass: epoch rounds, combined commit, and sequential replay.
+ *
+ * @param {Arborist} arborist Current session.
+ * @param {Function[]} funcs Pass modifiers, possibly a deferred subset.
+ * @param {number} iteration Zero-based iteration index.
+ * @param {number|undefined} maxMarkedNodes Options-level mark cap.
+ * @param {boolean} safely Whether to isolate invalid commits.
+ * @param {number} passNumber One-based pass number.
+ * @param {object} options Normalized iterative options.
+ * @param {boolean} [_asyncMode] Unused in the sync pass; async callers use {@link runGuardedPassAsync}.
+ * @return {{arborist: Arborist, changes: number, rejected: object[], empty: boolean}} Pass result.
+ */
+function runGuardedPass(arborist, funcs, iteration, maxMarkedNodes, safely, passNumber, options, _asyncMode) {
+  let round = funcs.slice();
+  let changes = 0;
+  const rejected = [];
+  const stats = {rounds: 0, deferred: 0, commits: 0, replays: 0};
+
+  /**
+   * @param {Arborist} session Current session.
+   * @param {Function} modifier Modifier to run.
+   * @return {Arborist} Returned session.
+   */
+  function invoke(session, modifier) {
+    return runModifier(session, modifier, iteration, maxMarkedNodes);
+  }
+
+  while (round.length) {
+    stats.rounds++;
+    const deferred = [];
+    const contributors = [];
+    for (let i = 0; i < round.length; i++) {
+      const modifier = round[i];
+      if (shouldSkipRecordedModifier(options.runRecord, arborist, modifier, 'guarded', maxMarkedNodes)) {
+        continue;
+      }
+      const pendingBefore = arborist.getNumberOfChanges();
+      const scriptBefore = arborist.script;
+      const checkpoint = arborist.beginMarkEpoch();
+      const nextArborist = invoke(arborist, modifier);
+      const threw = Boolean(runModifier.threw);
+
+      if (nextArborist !== arborist) {
+        arborist.rollbackMarkEpoch(checkpoint);
+        if (arborist.getNumberOfChanges() > 0) {
+          arborist.endMarkEpochs();
+          const flush = flushGuardedQueue(
+            arborist, contributors, safely, passNumber, stats, rejected, options, maxMarkedNodes, invoke);
+          arborist = flush.arborist;
+          changes += flush.changes;
+          if (flush.empty) return {arborist, changes, rejected, empty: true};
+          arborist = invoke(arborist, modifier);
+          if (arborist.getNumberOfChanges() > 0) {
+            contributors.push({
+              modifier,
+              threw: Boolean(runModifier.threw),
+              pendingBefore: 0,
+              scriptBefore: arborist.script,
+            });
+          }
+        } else {
+          arborist.endMarkEpochs();
+          arborist = nextArborist;
+        }
+        if (!arborist.ast?.length) {
+          return {arborist, changes, rejected, empty: true};
+        }
+        continue;
+      }
+
+      if (arborist.markConflict) {
+        if (typeof options.onGuardedConflict === 'function') {
+          options.onGuardedConflict({
+            modifier: modifier.name || '<anonymous>',
+            nodeId: arborist.markConflict.nodeId,
+            reason: arborist.markConflict.reason,
+          });
+        }
+        arborist.rollbackMarkEpoch(checkpoint);
+        deferred.push(modifier);
+        stats.deferred++;
+        continue;
+      }
+
+      if (arborist.getNumberOfChanges() > pendingBefore) {
+        contributors.push({modifier, threw, pendingBefore, scriptBefore});
+      }
+      maybeRecordModifierNoop(
+        options.runRecord, arborist, modifier, 'guarded', maxMarkedNodes,
+        pendingBefore, scriptBefore, threw);
+    }
+
+    arborist.endMarkEpochs();
+    const flush = flushGuardedQueue(
+      arborist, contributors, safely, passNumber, stats, rejected, options, maxMarkedNodes, invoke);
+    arborist = flush.arborist;
+    changes += flush.changes;
+    if (flush.empty) return {arborist, changes, rejected, empty: true};
+    round = deferred;
+  }
+
+  if (typeof options.onGuardedStats === 'function') options.onGuardedStats(stats);
+  return {arborist, changes, rejected, empty: false};
+}
+
+/**
+ * Async guarded pass that honors per-modifier worker timeouts.
+ *
+ * @param {Arborist} arborist Current session.
+ * @param {Function[]} funcs Pass modifiers.
+ * @param {number} iteration Zero-based iteration index.
+ * @param {number|undefined} maxMarkedNodes Options-level mark cap.
+ * @param {boolean} safely Whether to isolate invalid commits.
+ * @param {number} passNumber One-based pass number.
+ * @param {object} options Normalized iterative options.
+ * @return {Promise<{arborist: Arborist, changes: number, rejected: object[], empty: boolean}>} Pass result.
+ */
+async function runGuardedPassAsync(arborist, funcs, iteration, maxMarkedNodes, safely, passNumber, options) {
+  let round = funcs.slice();
+  let changes = 0;
+  const rejected = [];
+  const stats = {rounds: 0, deferred: 0, commits: 0, replays: 0};
+
+  /**
+   * @param {Arborist} session Current session.
+   * @param {Function} modifier Modifier to run.
+   * @return {Promise<Arborist>} Returned session.
+   */
+  async function invoke(session, modifier) {
+    const maxRunTimeMs = resolveMaxRunTimeMs(modifier);
+    if (maxRunTimeMs) {
+      return runModifierInWorker(session, modifier, iteration, maxMarkedNodes, maxRunTimeMs);
+    }
+    return runModifier(session, modifier, iteration, maxMarkedNodes);
+  }
+
+  while (round.length) {
+    stats.rounds++;
+    const deferred = [];
+    const contributors = [];
+    for (let i = 0; i < round.length; i++) {
+      const modifier = round[i];
+      if (shouldSkipRecordedModifier(options.runRecord, arborist, modifier, 'guarded', maxMarkedNodes)) {
+        continue;
+      }
+      const pendingBefore = arborist.getNumberOfChanges();
+      const scriptBefore = arborist.script;
+      const checkpoint = arborist.beginMarkEpoch();
+      const nextArborist = await invoke(arborist, modifier);
+      const threw = Boolean(runModifier.threw);
+
+      if (nextArborist !== arborist) {
+        arborist.rollbackMarkEpoch(checkpoint);
+        if (arborist.getNumberOfChanges() > 0) {
+          arborist.endMarkEpochs();
+          const flush = await flushGuardedQueueAsync(
+            arborist, contributors, safely, passNumber, stats, rejected, options, maxMarkedNodes, invoke);
+          arborist = flush.arborist;
+          changes += flush.changes;
+          if (flush.empty) return {arborist, changes, rejected, empty: true};
+          arborist = await invoke(arborist, modifier);
+          if (arborist.getNumberOfChanges() > 0) {
+            contributors.push({
+              modifier,
+              threw: Boolean(runModifier.threw),
+              pendingBefore: 0,
+              scriptBefore: arborist.script,
+            });
+          }
+        } else {
+          arborist.endMarkEpochs();
+          arborist = nextArborist;
+        }
+        if (!arborist.ast?.length) {
+          return {arborist, changes, rejected, empty: true};
+        }
+        continue;
+      }
+
+      if (arborist.markConflict) {
+        if (typeof options.onGuardedConflict === 'function') {
+          options.onGuardedConflict({
+            modifier: modifier.name || '<anonymous>',
+            nodeId: arborist.markConflict.nodeId,
+            reason: arborist.markConflict.reason,
+          });
+        }
+        arborist.rollbackMarkEpoch(checkpoint);
+        deferred.push(modifier);
+        stats.deferred++;
+        continue;
+      }
+
+      if (arborist.getNumberOfChanges() > pendingBefore) {
+        contributors.push({modifier, threw, pendingBefore, scriptBefore});
+      }
+      maybeRecordModifierNoop(
+        options.runRecord, arborist, modifier, 'guarded', maxMarkedNodes,
+        pendingBefore, scriptBefore, threw);
+    }
+
+    arborist.endMarkEpochs();
+    const flush = await flushGuardedQueueAsync(
+      arborist, contributors, safely, passNumber, stats, rejected, options, maxMarkedNodes, invoke);
+    arborist = flush.arborist;
+    changes += flush.changes;
+    if (flush.empty) return {arborist, changes, rejected, empty: true};
+    round = deferred;
+  }
+
+  if (typeof options.onGuardedStats === 'function') options.onGuardedStats(stats);
+  return {arborist, changes, rejected, empty: false};
 }
 
 /**
@@ -422,38 +895,60 @@ async function runModifierInWorker(arborist, modifier, iteration, defaultMaxMark
  * @return {string} Possibly modified source.
  */
 function applyIteratively(script, funcs, maxIterationsOrOptions = defaultMaxIterations) {
-  const {maxIterations, currentIteration, maxMarkedNodes, mode, arboristOptions} =
-    normalizeApplyOptions(maxIterationsOrOptions);
+  const options = normalizeApplyOptions(maxIterationsOrOptions);
+  const {maxIterations, currentIteration, maxMarkedNodes, mode, arboristOptions, runRecord} = options;
   if (maxIterations === 0) return script;
 
   let iteration = currentIteration || 0;
+  let arborist;
   try {
-    let arborist = new Arborist(script, arboristOptions);
+    arborist = createArboristForRun(script, arboristOptions, runRecord);
     while (arborist.ast?.length && iteration < maxIterations) {
       const iterationSource = arborist.script;
       const logEnabled = isLogEnabled(logger.logLevels.LOG);
       const iterationStartTime = logEnabled ? Date.now() : 0;
       let changesCounter = 0;
 
-      for (let i = 0; i < funcs.length; i++) {
-        const modifier = funcs[i];
-        const previousArborist = arborist;
-        const pendingBefore = previousArborist.getNumberOfChanges();
-        const nextArborist = runModifier(previousArborist, modifier, iteration, maxMarkedNodes);
-        const outcome = applyModifierOutcome(
-          mode, previousArborist, nextArborist, pendingBefore, modifier.name || '<anonymous>');
-        arborist = outcome.arborist;
-        changesCounter += outcome.changes;
-        if (outcome.empty) break;
-      }
+      if (mode === 'guarded') {
+        const pass = runGuardedPass(
+          arborist, funcs, iteration, maxMarkedNodes, false, iteration + 1, options);
+        arborist = pass.arborist;
+        changesCounter += pass.changes;
+        if (pass.empty) break;
+      } else {
+        const batchContributors = [];
+        for (let i = 0; i < funcs.length; i++) {
+          const modifier = funcs[i];
+          if (shouldSkipRecordedModifier(runRecord, arborist, modifier, mode, maxMarkedNodes)) continue;
+          const previousArborist = arborist;
+          const pendingBefore = previousArborist.getNumberOfChanges();
+          const scriptBefore = previousArborist.script;
+          const nextArborist = runModifier(previousArborist, modifier, iteration, maxMarkedNodes);
+          const threw = Boolean(runModifier.threw);
+          const outcome = applyModifierOutcome(
+            mode, previousArborist, nextArborist, pendingBefore, modifier.name || '<anonymous>');
+          arborist = outcome.arborist;
+          changesCounter += outcome.changes;
+          if (mode === 'batch' && arborist.getNumberOfChanges() > pendingBefore) {
+            batchContributors.push({modifier, threw, pendingBefore, scriptBefore});
+          }
+          maybeRecordModifierNoop(
+            runRecord, arborist, modifier, mode, maxMarkedNodes, pendingBefore, scriptBefore, threw);
+          if (outcome.empty) break;
+        }
 
-      changesCounter += commitBatchIfNeeded(mode, arborist).applied;
+        const batch = commitBatchIfNeeded(mode, arborist);
+        changesCounter += batch.applied;
+        maybeRecordBatchRejection(options, arborist, mode, maxMarkedNodes, batch, batchContributors);
+      }
       script = arborist.script;
       iteration++;
       logIterationComplete(iteration, iterationStartTime, changesCounter, arborist);
       if (script === iterationSource) break;
     }
+    storeRunRecordHandoff(runRecord, arborist, script, arboristOptions);
   } catch (error) {
+    if (runRecord) runRecord.handoff = null;
     if (error instanceof BatchCompatibilityError || error instanceof RangeError) throw error;
     if (isLogEnabled(logger.logLevels.ERROR)) {
       logger.error(`[-] Error on iteration #${iteration + 1}: ${error}\n${error.stack}`);
@@ -488,14 +983,15 @@ function applyIteratively(script, funcs, maxIterationsOrOptions = defaultMaxIter
  * @return {{script: string, rejected: import('./applyChangesSafely.js').RejectedChange[]}} Kept source and dropped edits.
  */
 function applyIterativelySafely(script, funcs, maxIterationsOrOptions = defaultMaxIterations) {
-  const {maxIterations, currentIteration, maxMarkedNodes, mode, arboristOptions} =
-    normalizeApplyOptions(maxIterationsOrOptions);
+  const options = normalizeApplyOptions(maxIterationsOrOptions);
+  const {maxIterations, currentIteration, maxMarkedNodes, mode, arboristOptions, runRecord} = options;
   if (maxIterations === 0) return {script, rejected: []};
 
   let iteration = currentIteration || 0;
   const rejected = [];
+  let arborist;
   try {
-    let arborist = new Arborist(script, arboristOptions);
+    arborist = createArboristForRun(script, arboristOptions, runRecord);
     while (arborist.ast?.length && iteration < maxIterations) {
       const iterationSource = arborist.script;
       const logEnabled = isLogEnabled(logger.logLevels.LOG);
@@ -503,29 +999,50 @@ function applyIterativelySafely(script, funcs, maxIterationsOrOptions = defaultM
       let changesCounter = 0;
       const passNumber = iteration + 1;
 
-      for (let i = 0; i < funcs.length; i++) {
-        const modifier = funcs[i];
-        const previousArborist = arborist;
-        const pendingBefore = previousArborist.getNumberOfChanges();
-        const nextArborist = runModifier(previousArborist, modifier, iteration, maxMarkedNodes);
-        const outcome = applyModifierOutcome(
-          mode, previousArborist, nextArborist, pendingBefore, modifier.name || '<anonymous>',
-          true, passNumber);
-        arborist = outcome.arborist;
-        changesCounter += outcome.changes;
-        for (let j = 0; j < outcome.rejected.length; j++) rejected.push(outcome.rejected[j]);
-        if (outcome.empty) break;
-      }
+      if (mode === 'guarded') {
+        const pass = runGuardedPass(
+          arborist, funcs, iteration, maxMarkedNodes, true, passNumber, options);
+        arborist = pass.arborist;
+        changesCounter += pass.changes;
+        for (let i = 0; i < pass.rejected.length; i++) rejected.push(pass.rejected[i]);
+        if (pass.empty) break;
+      } else {
+        const batchContributors = [];
+        for (let i = 0; i < funcs.length; i++) {
+          const modifier = funcs[i];
+          if (shouldSkipRecordedModifier(runRecord, arborist, modifier, mode, maxMarkedNodes)) continue;
+          const previousArborist = arborist;
+          const pendingBefore = previousArborist.getNumberOfChanges();
+          const scriptBefore = previousArborist.script;
+          const nextArborist = runModifier(previousArborist, modifier, iteration, maxMarkedNodes);
+          const threw = Boolean(runModifier.threw);
+          const outcome = applyModifierOutcome(
+            mode, previousArborist, nextArborist, pendingBefore, modifier.name || '<anonymous>',
+            true, passNumber);
+          arborist = outcome.arborist;
+          changesCounter += outcome.changes;
+          for (let j = 0; j < outcome.rejected.length; j++) rejected.push(outcome.rejected[j]);
+          if (mode === 'batch' && arborist.getNumberOfChanges() > pendingBefore) {
+            batchContributors.push({modifier, threw, pendingBefore, scriptBefore});
+          }
+          maybeRecordModifierNoop(
+            runRecord, arborist, modifier, mode, maxMarkedNodes, pendingBefore, scriptBefore, threw);
+          if (outcome.empty) break;
+        }
 
-      const batch = commitBatchIfNeeded(mode, arborist, true, passNumber);
-      changesCounter += batch.applied;
-      for (let i = 0; i < batch.rejected.length; i++) rejected.push(batch.rejected[i]);
+        const batch = commitBatchIfNeeded(mode, arborist, true, passNumber);
+        changesCounter += batch.applied;
+        for (let i = 0; i < batch.rejected.length; i++) rejected.push(batch.rejected[i]);
+        maybeRecordBatchRejection(options, arborist, mode, maxMarkedNodes, batch, batchContributors);
+      }
       script = arborist.script;
       iteration++;
       logIterationComplete(iteration, iterationStartTime, changesCounter, arborist);
       if (script === iterationSource) break;
     }
+    storeRunRecordHandoff(runRecord, arborist, script, arboristOptions);
   } catch (error) {
+    if (runRecord) runRecord.handoff = null;
     if (error instanceof BatchCompatibilityError || error instanceof RangeError) throw error;
     if (isLogEnabled(logger.logLevels.ERROR)) {
       logger.error(`[-] Error on iteration #${iteration + 1}: ${error}\n${error.stack}`);
@@ -555,41 +1072,63 @@ function applyIterativelySafely(script, funcs, maxIterationsOrOptions = defaultM
  * @return {Promise<string>} Possibly modified source.
  */
 async function applyIterativelyAsync(script, funcs, maxIterationsOrOptions = defaultMaxIterations) {
-  const {maxIterations, currentIteration, maxMarkedNodes, mode, arboristOptions} =
-    normalizeApplyOptions(maxIterationsOrOptions);
+  const options = normalizeApplyOptions(maxIterationsOrOptions);
+  const {maxIterations, currentIteration, maxMarkedNodes, mode, arboristOptions, runRecord} = options;
   if (maxIterations === 0) return script;
 
   let iteration = currentIteration || 0;
+  let arborist;
   try {
-    let arborist = new Arborist(script, arboristOptions);
+    arborist = createArboristForRun(script, arboristOptions, runRecord);
     while (arborist.ast?.length && iteration < maxIterations) {
       const iterationSource = arborist.script;
       const logEnabled = isLogEnabled(logger.logLevels.LOG);
       const iterationStartTime = logEnabled ? Date.now() : 0;
       let changesCounter = 0;
 
-      for (let i = 0; i < funcs.length; i++) {
-        const modifier = funcs[i];
-        const previousArborist = arborist;
-        const pendingBefore = previousArborist.getNumberOfChanges();
-        const maxRunTimeMs = resolveMaxRunTimeMs(modifier);
-        const nextArborist = maxRunTimeMs ?
-          await runModifierInWorker(previousArborist, modifier, iteration, maxMarkedNodes, maxRunTimeMs) :
-          runModifier(previousArborist, modifier, iteration, maxMarkedNodes);
-        const outcome = applyModifierOutcome(
-          mode, previousArborist, nextArborist, pendingBefore, modifier.name || '<anonymous>');
-        arborist = outcome.arborist;
-        changesCounter += outcome.changes;
-        if (outcome.empty) break;
-      }
+      if (mode === 'guarded') {
+        const pass = await runGuardedPassAsync(
+          arborist, funcs, iteration, maxMarkedNodes, false, iteration + 1, options);
+        arborist = pass.arborist;
+        changesCounter += pass.changes;
+        if (pass.empty) break;
+      } else {
+        const batchContributors = [];
+        for (let i = 0; i < funcs.length; i++) {
+          const modifier = funcs[i];
+          if (shouldSkipRecordedModifier(runRecord, arborist, modifier, mode, maxMarkedNodes)) continue;
+          const previousArborist = arborist;
+          const pendingBefore = previousArborist.getNumberOfChanges();
+          const scriptBefore = previousArborist.script;
+          const maxRunTimeMs = resolveMaxRunTimeMs(modifier);
+          const nextArborist = maxRunTimeMs ?
+            await runModifierInWorker(previousArborist, modifier, iteration, maxMarkedNodes, maxRunTimeMs) :
+            runModifier(previousArborist, modifier, iteration, maxMarkedNodes);
+          const threw = Boolean(runModifier.threw);
+          const outcome = applyModifierOutcome(
+            mode, previousArborist, nextArborist, pendingBefore, modifier.name || '<anonymous>');
+          arborist = outcome.arborist;
+          changesCounter += outcome.changes;
+          if (mode === 'batch' && arborist.getNumberOfChanges() > pendingBefore) {
+            batchContributors.push({modifier, threw, pendingBefore, scriptBefore});
+          }
+          maybeRecordModifierNoop(
+            runRecord, arborist, modifier, mode, maxMarkedNodes, pendingBefore, scriptBefore, threw);
+          if (outcome.empty) break;
+        }
 
-      changesCounter += commitBatchIfNeeded(mode, arborist).applied;
+        const batch = commitBatchIfNeeded(mode, arborist);
+        changesCounter += batch.applied;
+        maybeRecordBatchRejection(options, arborist, mode, maxMarkedNodes, batch, batchContributors);
+      }
       script = arborist.script;
       iteration++;
       logIterationComplete(iteration, iterationStartTime, changesCounter, arborist);
       if (script === iterationSource) break;
     }
+    storeRunRecordHandoff(runRecord, arborist, script, arboristOptions);
   } catch (error) {
+    if (runRecord) runRecord.handoff = null;
     if (error instanceof BatchCompatibilityError || error instanceof RangeError) throw error;
     if (isLogEnabled(logger.logLevels.ERROR)) {
       logger.error(`[-] Error on iteration #${iteration + 1}: ${error}\n${error.stack}`);
@@ -617,14 +1156,15 @@ async function applyIterativelyAsync(script, funcs, maxIterationsOrOptions = def
  * @return {Promise<{script: string, rejected: import('./applyChangesSafely.js').RejectedChange[]}>} Kept source and dropped edits.
  */
 async function applyIterativelyAsyncSafely(script, funcs, maxIterationsOrOptions = defaultMaxIterations) {
-  const {maxIterations, currentIteration, maxMarkedNodes, mode, arboristOptions} =
-    normalizeApplyOptions(maxIterationsOrOptions);
+  const options = normalizeApplyOptions(maxIterationsOrOptions);
+  const {maxIterations, currentIteration, maxMarkedNodes, mode, arboristOptions, runRecord} = options;
   if (maxIterations === 0) return {script, rejected: []};
 
   let iteration = currentIteration || 0;
   const rejected = [];
+  let arborist;
   try {
-    let arborist = new Arborist(script, arboristOptions);
+    arborist = createArboristForRun(script, arboristOptions, runRecord);
     while (arborist.ast?.length && iteration < maxIterations) {
       const iterationSource = arborist.script;
       const logEnabled = isLogEnabled(logger.logLevels.LOG);
@@ -632,32 +1172,53 @@ async function applyIterativelyAsyncSafely(script, funcs, maxIterationsOrOptions
       let changesCounter = 0;
       const passNumber = iteration + 1;
 
-      for (let i = 0; i < funcs.length; i++) {
-        const modifier = funcs[i];
-        const previousArborist = arborist;
-        const pendingBefore = previousArborist.getNumberOfChanges();
-        const maxRunTimeMs = resolveMaxRunTimeMs(modifier);
-        const nextArborist = maxRunTimeMs ?
-          await runModifierInWorker(previousArborist, modifier, iteration, maxMarkedNodes, maxRunTimeMs) :
-          runModifier(previousArborist, modifier, iteration, maxMarkedNodes);
-        const outcome = applyModifierOutcome(
-          mode, previousArborist, nextArborist, pendingBefore, modifier.name || '<anonymous>',
-          true, passNumber);
-        arborist = outcome.arborist;
-        changesCounter += outcome.changes;
-        for (let j = 0; j < outcome.rejected.length; j++) rejected.push(outcome.rejected[j]);
-        if (outcome.empty) break;
-      }
+      if (mode === 'guarded') {
+        const pass = await runGuardedPassAsync(
+          arborist, funcs, iteration, maxMarkedNodes, true, passNumber, options);
+        arborist = pass.arborist;
+        changesCounter += pass.changes;
+        for (let i = 0; i < pass.rejected.length; i++) rejected.push(pass.rejected[i]);
+        if (pass.empty) break;
+      } else {
+        const batchContributors = [];
+        for (let i = 0; i < funcs.length; i++) {
+          const modifier = funcs[i];
+          if (shouldSkipRecordedModifier(runRecord, arborist, modifier, mode, maxMarkedNodes)) continue;
+          const previousArborist = arborist;
+          const pendingBefore = previousArborist.getNumberOfChanges();
+          const scriptBefore = previousArborist.script;
+          const maxRunTimeMs = resolveMaxRunTimeMs(modifier);
+          const nextArborist = maxRunTimeMs ?
+            await runModifierInWorker(previousArborist, modifier, iteration, maxMarkedNodes, maxRunTimeMs) :
+            runModifier(previousArborist, modifier, iteration, maxMarkedNodes);
+          const threw = Boolean(runModifier.threw);
+          const outcome = applyModifierOutcome(
+            mode, previousArborist, nextArborist, pendingBefore, modifier.name || '<anonymous>',
+            true, passNumber);
+          arborist = outcome.arborist;
+          changesCounter += outcome.changes;
+          for (let j = 0; j < outcome.rejected.length; j++) rejected.push(outcome.rejected[j]);
+          if (mode === 'batch' && arborist.getNumberOfChanges() > pendingBefore) {
+            batchContributors.push({modifier, threw, pendingBefore, scriptBefore});
+          }
+          maybeRecordModifierNoop(
+            runRecord, arborist, modifier, mode, maxMarkedNodes, pendingBefore, scriptBefore, threw);
+          if (outcome.empty) break;
+        }
 
-      const batch = commitBatchIfNeeded(mode, arborist, true, passNumber);
-      changesCounter += batch.applied;
-      for (let i = 0; i < batch.rejected.length; i++) rejected.push(batch.rejected[i]);
+        const batch = commitBatchIfNeeded(mode, arborist, true, passNumber);
+        changesCounter += batch.applied;
+        for (let i = 0; i < batch.rejected.length; i++) rejected.push(batch.rejected[i]);
+        maybeRecordBatchRejection(options, arborist, mode, maxMarkedNodes, batch, batchContributors);
+      }
       script = arborist.script;
       iteration++;
       logIterationComplete(iteration, iterationStartTime, changesCounter, arborist);
       if (script === iterationSource) break;
     }
+    storeRunRecordHandoff(runRecord, arborist, script, arboristOptions);
   } catch (error) {
+    if (runRecord) runRecord.handoff = null;
     if (error instanceof BatchCompatibilityError || error instanceof RangeError) throw error;
     if (isLogEnabled(logger.logLevels.ERROR)) {
       logger.error(`[-] Error on iteration #${iteration + 1}: ${error}\n${error.stack}`);

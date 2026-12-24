@@ -41,6 +41,9 @@ describe('Functionality tests', () => {
       'isDescendant',
       'getDescendantsOfType',
       'MarkConflictError',
+      'hashScript',
+      'createRunRecord',
+      'releaseRunRecordAst',
     ];
     const flast = await import(path.resolve(`${__dirname  }/../src/index.js`));
     for (const importName of availableImports) {
